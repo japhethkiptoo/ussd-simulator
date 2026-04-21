@@ -1,0 +1,276 @@
+pub mod key;
+pub mod turn;
+
+use crate::adapter::{AdapterRequest, UssdAdapter, into_turn};
+use crate::session::turn::{ResponseType, Turn};
+use std::time::Instant;
+
+// ── Session state ─────────────────────────────────────────────────────────────
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum SessionState {
+    /// Not yet started
+    Idle,
+    /// Waiting for user input (last response was CON)
+    Active,
+    /// Service returned END — session complete
+    Ended,
+    /// Session exceeded timeout
+    TimedOut,
+    /// Adapter or routing error
+    Error(String),
+}
+
+impl std::fmt::Display for SessionState {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            SessionState::Idle        => write!(f, "IDLE"),
+            SessionState::Active      => write!(f, "ACTIVE"),
+            SessionState::Ended       => write!(f, "ENDED"),
+            SessionState::TimedOut    => write!(f, "TIMED OUT"),
+            SessionState::Error(e)    => write!(f, "ERROR: {}", e),
+        }
+    }
+}
+
+// ── Session ───────────────────────────────────────────────────────────────────
+
+pub struct Session {
+    pub key:          String,
+    pub msisdn:       String,
+    pub service_code: String,
+    pub state:        SessionState,
+    pub turns:        Vec<Turn>,
+    started_at:       Option<Instant>,
+    timeout_secs:     u64,
+    turn_counter:     u32,
+}
+
+impl Session {
+    pub fn new(key: String, msisdn: String, service_code: String, timeout_secs: u64) -> Self {
+        Self {
+            key,
+            msisdn,
+            service_code,
+            state:        SessionState::Idle,
+            turns:        Vec::new(),
+            started_at:   None,
+            timeout_secs,
+            turn_counter: 0,
+        }
+    }
+
+    // ── Public API ────────────────────────────────────────────────────────────
+
+    pub fn dial(&mut self, adapter: &dyn UssdAdapter) -> Result<String, String> {
+        match &self.state {
+            SessionState::Active => return Err("Session already active".into()),
+            _ => {}
+        }
+        self.turns.clear();
+        self.turn_counter = 0;
+        self.started_at = Some(Instant::now());
+        self.state = SessionState::Active;
+        self.execute_turn("", adapter)
+    }
+
+    pub fn send(&mut self, input: &str, adapter: &dyn UssdAdapter) -> Result<String, String> {
+        match &self.state {
+            SessionState::Active => {}
+            other => return Err(format!("Cannot send — session is {}", other)),
+        }
+        if self.check_timeout() {
+            return Err("Session timed out".into());
+        }
+        self.execute_turn(input, adapter)
+    }
+
+    pub fn terminate(&mut self) {
+        if matches!(self.state, SessionState::Active) {
+            self.state = SessionState::Ended;
+        }
+    }
+
+    // ── Accessors ─────────────────────────────────────────────────────────────
+
+    pub fn current_display(&self) -> &str {
+        self.turns.last()
+            .map(|t| t.display_text.as_str())
+            .unwrap_or("")
+    }
+
+    pub fn last_turn(&self) -> Option<&Turn> {
+        self.turns.last()
+    }
+
+    pub fn elapsed_secs(&self) -> u64 {
+        self.started_at.map(|s| s.elapsed().as_secs()).unwrap_or(0)
+    }
+
+    pub fn time_left_secs(&self) -> u64 {
+        self.timeout_secs.saturating_sub(self.elapsed_secs())
+    }
+
+    pub fn is_active(&self) -> bool {
+        matches!(self.state, SessionState::Active)
+    }
+
+    pub fn is_done(&self) -> bool {
+        matches!(self.state, SessionState::Ended | SessionState::TimedOut | SessionState::Error(_))
+    }
+
+    // ── Internal ──────────────────────────────────────────────────────────────
+
+    fn execute_turn(&mut self, input: &str, adapter: &dyn UssdAdapter) -> Result<String, String> {
+        self.turn_counter += 1;
+
+        let req = AdapterRequest {
+            session_key:  self.key.clone(),
+            msisdn:       self.msisdn.clone(),
+            service_code: self.service_code.clone(),
+            turn_number:  self.turn_counter,
+            user_input:   input.to_string(),
+        };
+
+        let res = adapter.execute(&req).map_err(|e| {
+            self.state = SessionState::Error(e.clone());
+            e
+        })?;
+
+        let turn = into_turn(&req, res);
+        let display = turn.display_text.clone();
+        let rtype = turn.response_type.clone();
+
+        self.turns.push(turn);
+
+        match rtype {
+            ResponseType::Continue => self.state = SessionState::Active,
+            ResponseType::End      => self.state = SessionState::Ended,
+            ResponseType::Error    => {
+                self.state = SessionState::Error("Bad response from service".into());
+            }
+        }
+
+        Ok(display)
+    }
+
+    fn check_timeout(&mut self) -> bool {
+        if let Some(start) = self.started_at {
+            if start.elapsed().as_secs() >= self.timeout_secs {
+                self.state = SessionState::TimedOut;
+                return true;
+            }
+        }
+        false
+    }
+}
+
+// ── Tests ─────────────────────────────────────────────────────────────────────
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::adapter::mock::MockAdapter;
+    use crate::config::{MockFlow, MockNode};
+    use std::collections::HashMap;
+
+    fn make_flow() -> MockFlow {
+        let mut nodes = HashMap::new();
+        nodes.insert("main".into(), MockNode {
+            text: "CON Main Menu\n1. Balance\n2. Exit".into(),
+            options: [("1","balance"),("2","bye")]
+                .iter().map(|(k,v)|(k.to_string(),v.to_string())).collect(),
+        });
+        nodes.insert("balance".into(), MockNode {
+            text: "CON Balance: KES 100\n0. Back".into(),
+            options: [("0","main")]
+                .iter().map(|(k,v)|(k.to_string(),v.to_string())).collect(),
+        });
+        nodes.insert("bye".into(), MockNode {
+            text: "END Goodbye!".into(),
+            options: HashMap::new(),
+        });
+        MockFlow { entry: "main".into(), nodes }
+    }
+
+    fn make_session() -> Session {
+        Session::new("SIM-TEST-0001".into(), "254700000000".into(), "*123#".into(), 120)
+    }
+
+    #[test]
+    fn dial_starts_session() {
+        let adapter = MockAdapter::new(make_flow());
+        let mut sess = make_session();
+        let text = sess.dial(&adapter).unwrap();
+        assert!(text.contains("Main Menu"));
+        assert_eq!(sess.state, SessionState::Active);
+    }
+
+    #[test]
+    fn send_valid_input_advances_session() {
+        let adapter = MockAdapter::new(make_flow());
+        let mut sess = make_session();
+        sess.dial(&adapter).unwrap();
+        let text = sess.send("1", &adapter).unwrap();
+        assert!(text.contains("Balance"));
+        assert_eq!(sess.state, SessionState::Active);
+    }
+
+    #[test]
+    fn end_node_transitions_to_ended() {
+        let adapter = MockAdapter::new(make_flow());
+        let mut sess = make_session();
+        sess.dial(&adapter).unwrap();
+        sess.send("2", &adapter).unwrap();
+        assert_eq!(sess.state, SessionState::Ended);
+    }
+
+    #[test]
+    fn invalid_input_returns_error() {
+        let adapter = MockAdapter::new(make_flow());
+        let mut sess = make_session();
+        sess.dial(&adapter).unwrap();
+        let result = sess.send("9", &adapter);
+        assert!(result.is_err());
+    }
+
+    #[test]
+    fn turns_are_recorded() {
+        let adapter = MockAdapter::new(make_flow());
+        let mut sess = make_session();
+        sess.dial(&adapter).unwrap();
+        sess.send("1", &adapter).unwrap();
+        assert_eq!(sess.turns.len(), 2);
+        assert_eq!(sess.turns[0].number, 1);
+        assert_eq!(sess.turns[1].number, 2);
+    }
+
+    #[test]
+    fn terminate_ends_active_session() {
+        let adapter = MockAdapter::new(make_flow());
+        let mut sess = make_session();
+        sess.dial(&adapter).unwrap();
+        sess.terminate();
+        assert_eq!(sess.state, SessionState::Ended);
+    }
+
+    #[test]
+    fn cannot_send_when_idle() {
+        let adapter = MockAdapter::new(make_flow());
+        let mut sess = make_session();
+        let result = sess.send("1", &adapter);
+        assert!(result.is_err());
+    }
+
+    #[test]
+    fn redial_resets_session() {
+        let adapter = MockAdapter::new(make_flow());
+        let mut sess = make_session();
+        sess.dial(&adapter).unwrap();
+        sess.send("2", &adapter).unwrap();
+        assert_eq!(sess.state, SessionState::Ended);
+        sess.dial(&adapter).unwrap();
+        assert_eq!(sess.state, SessionState::Active);
+        assert_eq!(sess.turns.len(), 1);
+    }
+}

@@ -1,0 +1,17 @@
+name: "XYZ Demo"
+msisdn: "254712000000"
+service_code: "*123#"
+log_dir: "logs"
+
+transport:
+  adapter: africas_talking
+  url: "https://your-service.com/ussd"
+  timeout_secs: 30
+  headers:
+    Authorization: "Bearer your-token"
+  fields:
+    session_id: sessionId
+    msisdn: phoneNumber
+    input: text
+    service_code: serviceCode
+    response: response

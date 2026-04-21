@@ -1,0 +1,84 @@
+# USSD Simulator — session config
+# Usage: ussd_simulator config/demo.yaml
+
+name: "SimBank Demo"
+msisdn: "254712000000"
+service_code: "*123#"
+log_dir: "logs"
+
+transport:
+  adapter: mock
+  url: ~
+  timeout_secs: 30
+  headers: {}
+  fields:
+    session_id: sessionId
+    msisdn: phoneNumber
+    input: text
+    service_code: serviceCode
+    response: response
+
+mock_flow:
+  entry: "main"
+  nodes:
+    main:
+      text: "CON Welcome to SimBank\n1. Account\n2. Transfer\n3. Airtime\n0. Exit"
+      options:
+        "1": "account"
+        "2": "transfer"
+        "3": "airtime"
+        "0": "bye"
+
+    account:
+      text: "CON Account Services\n1. Balance\n2. Mini Statement\n9. Back"
+      options:
+        "1": "balance"
+        "2": "statement"
+        "9": "main"
+
+    balance:
+      text: "CON Balance: KES 12,450.00\n\n0. Main Menu"
+      options:
+        "0": "main"
+
+    statement:
+      text: "CON Last 3 Txns:\n+2000 Salary\n-500 Transfer\n-150 Airtime\n\n0. Back"
+      options:
+        "0": "account"
+
+    transfer:
+      text: "CON Transfer Money\n1. To Mobile\n2. To Bank\n9. Back"
+      options:
+        "1": "transfer_confirm"
+        "2": "transfer_bank"
+        "9": "main"
+
+    transfer_confirm:
+      text: "CON Send KES 100 to 0712345678?\n1. Confirm\n2. Cancel"
+      options:
+        "1": "transfer_ok"
+        "2": "transfer"
+
+    transfer_bank:
+      text: "END Bank transfer coming soon."
+      options: {}
+
+    transfer_ok:
+      text: "END Transfer OK!\nKES 100 sent to 0712345678\nRef: TXN20240418001"
+      options: {}
+
+    airtime:
+      text: "CON Buy Airtime\n1. KES 10\n2. KES 50\n3. KES 100\n9. Back"
+      options:
+        "1": "airtime_ok"
+        "2": "airtime_ok"
+        "3": "airtime_ok"
+        "9": "main"
+
+    airtime_ok:
+      text: "END Airtime purchased!\nNew balance: KES 12,350.00"
+      options: {}
+
+    bye:
+      text: "END Thank you for using SimBank. Goodbye!"
+      options: {}
