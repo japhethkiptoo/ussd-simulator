@@ -14,11 +14,12 @@ use crate::{session::SessionState, tui::pending::RequestState};
 pub fn draw(f: &mut Frame, app: &App) {
     let area = f.area();
 
-    // ── Outer layout: body + status bar ──────────────────────────────────────
+    // ── Outer layout: body + progress bar + status bar ───────────────────────
     let outer = Layout::default()
         .direction(Direction::Vertical)
         .constraints([
             Constraint::Min(0),    // body
+            Constraint::Length(1), // progress bar (hidden when idle)
             Constraint::Length(1), // status bar
         ])
         .split(area);
@@ -36,7 +37,8 @@ pub fn draw(f: &mut Frame, app: &App) {
     draw_info_pane(f, app, columns[0]);
     draw_phone_pane(f, app, columns[1]);
     draw_log_pane(f, app, columns[2]);
-    draw_status_bar(f, app, outer[1]);
+    draw_progress_bar(f, app, outer[1]);
+    draw_status_bar(f, app, outer[2]);
 
     // Draw error panel on top if toggled
     if app.show_errors {

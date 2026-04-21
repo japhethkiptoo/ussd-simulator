@@ -1,13 +1,11 @@
 pub mod key;
 pub mod turn;
 
-use anyhow::Ok;
 use chrono::Local;
 
 use crate::adapter::{AdapterRequest, UssdAdapter, into_turn};
 use crate::config::TextMode;
 use crate::session::turn::{ResponseType, Turn, parse_response};
-use std::error::Error;
 use std::time::Instant;
 
 // ── Session state ─────────────────────────────────────────────────────────────
@@ -125,8 +123,8 @@ impl Session {
         Ok(())
     }
 
-    pub fn build_request(&mut self, input: &str) -> crate::adapter::AdapterRequest {
-        crate::adapter::AdapterRequest {
+    pub fn build_request(&mut self, input: &str) -> AdapterRequest {
+        AdapterRequest {
             session_key: self.key.clone(),
             msisdn: self.msisdn.clone(),
             service_code: self.service_code.clone(),
@@ -156,14 +154,19 @@ impl Session {
         self.turns.push(turn);
 
         match response_type {
-            crate::session::turn::ResponseType::Continue => self.state = SessionState::Active,
-            crate::session::turn::ResponseType::End => self.state = SessionState::Ended,
+            crate::session::turn::ResponseType::Continue => {
+                self.state = SessionState::Active;
+                Ok(display_text)
+            }
+            crate::session::turn::ResponseType::End => {
+                self.state = SessionState::Ended;
+                Ok(display_text)
+            }
             crate::session::turn::ResponseType::Error => {
                 self.state = SessionState::Error("Bad response from service".into());
+                Err(display_text)
             }
         }
-
-        Ok(display_text)
     }
 
     pub fn terminate(&mut self) {
