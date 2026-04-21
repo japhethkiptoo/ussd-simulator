@@ -1,3 +1,6 @@
+use std::sync::{Arc, Mutex};
+use std::time::Instant;
+
 use chrono::Local;
 
 use crate::adapter::UssdAdapter;
@@ -9,6 +12,7 @@ use crate::config::{AdapterKind, SimConfig};
 use crate::log::LogStore;
 use crate::session::Session;
 use crate::session::key;
+use crate::tui::pending::{Pending, RequestState, new_pending, spinner_frame};
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum Focus {
@@ -30,6 +34,9 @@ pub struct App {
     pub show_errors: bool,
     pub error_scroll: usize,
     adapter: Option<Box<dyn UssdAdapter>>,
+
+    /// Shared state for in-flight HTTP request
+    pub pending: Pending,
 }
 
 impl App {
@@ -46,6 +53,7 @@ impl App {
             show_errors: false,
             error_scroll: 0,
             adapter: None,
+            pending: new_pending(),
         }
     }
 
@@ -216,26 +224,159 @@ impl App {
             return;
         }
 
-        let adapter = self.adapter.as_ref().unwrap();
-        let session = self.session.as_mut().unwrap();
-        let result = session.send(&input, adapter.as_ref());
-        let is_done = session.is_done();
-        let state = session.state.to_string();
+        // Check if a request is already in flight
+        {
+            let p = self.pending.lock().unwrap();
+            if matches!(&*p, Some(RequestState::InFlight { .. })) {
+                self.status = "Request in flight — please wait...".into();
+                return;
+            }
+        }
 
+        // For mock adapter, execute synchronously (no network, instant)
+        let is_mock = matches!(
+            self.config.transport.adapter,
+            crate::config::AdapterKind::Mock
+        );
+
+        if is_mock {
+            let adapter = self.adapter.as_ref().unwrap();
+            let session = self.session.as_mut().unwrap();
+            let result = session.send(&input, adapter.as_ref());
+            let is_done = session.is_done();
+            let state = session.state.to_string();
+            self.clear_input();
+            match result {
+                Ok(_) => {
+                    self.scroll_to_bottom();
+                    if is_done {
+                        self.status = format!("{}  |  S=save log  D=new session  E=errors", state);
+                    } else {
+                        self.status = "Enter=send  T=terminate  S=save  E=errors".into();
+                    }
+                }
+                Err(e) => self.push_error(format!("Turn failed: {}", e)),
+            }
+            return;
+        }
+
+        // HTTP adapters — spawn background thread
+        // Build the AdapterRequest here so we can move it into the thread
+        let session = self.session.as_mut().unwrap();
+        if let Err(e) = session.prepare_send(&input) {
+            self.push_error(format!("Send error: {}", e));
+            return;
+        }
+        let req = session.build_request(&input);
         self.clear_input();
 
-        match result {
-            Ok(_) => {
-                self.scroll_to_bottom();
-                if is_done {
-                    self.status = format!("{}  |  S=save log  D=new session", state);
-                } else {
-                    self.status = "Enter=send  T=terminate  S=save log".into();
+        // Clone what the thread needs
+        let adapter: Box<dyn crate::adapter::UssdAdapter + Send> = self.adapter_clone_send();
+        let pending = Arc::clone(&self.pending);
+        let started = Instant::now();
+
+        // Mark as in-flight
+        {
+            let mut p = pending.lock().unwrap();
+            *p = Some(RequestState::InFlight {
+                started_at: started,
+            });
+        }
+
+        self.status = "Sending request...".into();
+
+        std::thread::spawn(move || {
+            let result = adapter.execute(&req).map(|res| res.raw_body);
+            let mut p = pending.lock().unwrap();
+            *p = Some(RequestState::Done(result));
+        });
+    }
+
+    /// Called every frame from the render loop to check if a pending request finished.
+    pub fn poll_pending(&mut self) {
+        let state = {
+            let p = self.pending.lock().unwrap();
+            p.clone()
+        };
+
+        match state {
+            Some(RequestState::Done(result)) => {
+                // Clear the pending slot
+                {
+                    let mut p = self.pending.lock().unwrap();
+                    *p = None;
+                }
+
+                let session = match self.session.as_mut() {
+                    Some(s) => s,
+                    None => return,
+                };
+
+                match result {
+                    Ok(raw_body) => {
+                        let apply_result = session.apply_response(raw_body);
+                        let is_done = session.is_done();
+                        let state = session.state.to_string();
+                        match apply_result {
+                            Ok(_) => {
+                                self.scroll_to_bottom();
+                                if is_done {
+                                    self.status = format!(
+                                        "{}  |  S=save log  D=new session  E=errors",
+                                        state
+                                    );
+                                } else {
+                                    self.status =
+                                        "Enter=send  T=terminate  S=save  E=errors".into();
+                                }
+                            }
+                            Err(e) => self.push_error(format!("Response error: {}", e)),
+                        }
+                    }
+                    Err(e) => {
+                        self.push_error(format!("HTTP request failed: {}", e));
+                    }
                 }
             }
-            Err(e) => {
-                self.push_error(format!("Turn failed: {}", e));
+            Some(RequestState::InFlight { started_at }) => {
+                let elapsed = started_at.elapsed().as_millis();
+                let frame = spinner_frame(started_at);
+                self.status = format!(
+                    "{} Waiting for response... {}ms  |  T=cancel",
+                    frame, elapsed
+                );
             }
+            None => {}
+        }
+    }
+
+    /// Returns a Send-able clone of the current adapter for use in threads.
+    fn adapter_clone_send(&self) -> Box<dyn crate::adapter::UssdAdapter + Send> {
+        use crate::config::AdapterKind;
+        match self.config.transport.adapter {
+            AdapterKind::AfricasTalking => {
+                Box::new(crate::adapter::africas_talking::AfricasTalkingAdapter::new(
+                    self.config.transport.url.clone().unwrap_or_default(),
+                    self.config.transport.fields.clone(),
+                    self.config.transport.headers.clone(),
+                    self.config.transport.timeout_secs,
+                ))
+            }
+            AdapterKind::CustomPost => {
+                Box::new(crate::adapter::custom_post::CustomPostAdapter::new(
+                    self.config.transport.url.clone().unwrap_or_default(),
+                    self.config.transport.fields.clone(),
+                    self.config.transport.headers.clone(),
+                    self.config.transport.timeout_secs,
+                ))
+            }
+            AdapterKind::CustomGet => Box::new(crate::adapter::custom_get::CustomGetAdapter::new(
+                self.config.transport.url.clone().unwrap_or_default(),
+                self.config.transport.fields.clone(),
+                self.config.transport.headers.clone(),
+                self.config.transport.timeout_secs,
+            )),
+            AdapterKind::Mock => unreachable!("mock is handled synchronously"),
         }
     }
 

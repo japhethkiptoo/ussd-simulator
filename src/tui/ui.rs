@@ -7,8 +7,8 @@ use ratatui::{
 };
 
 use super::app::App;
-use crate::session::SessionState;
 use crate::session::turn::ResponseType;
+use crate::{session::SessionState, tui::pending::RequestState};
 
 /// Entry point — called every frame
 pub fn draw(f: &mut Frame, app: &App) {
@@ -398,4 +398,47 @@ pub fn draw_error_panel(f: &mut Frame, app: &App) {
 
     let list = List::new(visible).block(block);
     f.render_widget(list, panel);
+}
+
+// ── HTTP progress bar ─────────────────────────────────────────────────────────
+
+/// Overlays a slim progress bar on the status bar when an HTTP request is in flight.
+/// Hidden when idle — takes up no space.
+fn draw_progress_bar(f: &mut Frame, app: &App, area: Rect) {
+    let p = app.pending.lock().unwrap();
+
+    let started_at = match &*p {
+        Some(RequestState::InFlight { started_at }) => *started_at,
+        _ => return, // nothing in flight — don't draw
+    };
+
+    drop(p); // release lock before rendering
+
+    let elapsed_ms = started_at.elapsed().as_millis() as u64;
+    let timeout_ms = app.config.transport.timeout_secs * 1000;
+
+    // Fraction of timeout used so far — clamp to 0..1
+    let fraction = (elapsed_ms as f64 / timeout_ms as f64).min(1.0);
+
+    // Bar fills from left: ████████░░░░░░  (filled / empty)
+    let bar_width = area.width.saturating_sub(2) as usize; // minus borders
+    let filled = (fraction * bar_width as f64) as usize;
+    let empty = bar_width.saturating_sub(filled);
+
+    let bar_color = if fraction < 0.5 {
+        Color::Green
+    } else if fraction < 0.80 {
+        Color::Yellow
+    } else {
+        Color::Red
+    };
+
+    let filled_str: String = "█".repeat(filled);
+    let empty_str: String = "░".repeat(empty);
+
+    let para = Paragraph::new(format!("{}{}", filled_str, empty_str))
+        .style(Style::default().fg(bar_color).bg(Color::Black));
+
+    f.render_widget(Clear, area);
+    f.render_widget(para, area);
 }

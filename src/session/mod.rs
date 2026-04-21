@@ -1,9 +1,13 @@
 pub mod key;
 pub mod turn;
 
+use anyhow::Ok;
+use chrono::Local;
+
 use crate::adapter::{AdapterRequest, UssdAdapter, into_turn};
 use crate::config::TextMode;
-use crate::session::turn::{ResponseType, Turn};
+use crate::session::turn::{ResponseType, Turn, parse_response};
+use std::error::Error;
 use std::time::Instant;
 
 // ── Session state ─────────────────────────────────────────────────────────────
@@ -102,6 +106,64 @@ impl Session {
             return Err("Session timed out".into());
         }
         self.execute_turn(input, adapter)
+    }
+
+    pub fn prepare_send(&mut self, input: &str) -> Result<(), String> {
+        match &self.state {
+            SessionState::Active => {}
+            other => return Err(format!("Cannot send - session is {:?}", other)),
+        }
+
+        if self.check_timeout() {
+            return Err("Session timed out".into());
+        }
+
+        self.turn_counter += 1;
+        self.last_activity_at = Some(Instant::now());
+        self.input_history.push(input.to_string());
+
+        Ok(())
+    }
+
+    pub fn build_request(&mut self, input: &str) -> crate::adapter::AdapterRequest {
+        crate::adapter::AdapterRequest {
+            session_key: self.key.clone(),
+            msisdn: self.msisdn.clone(),
+            service_code: self.service_code.clone(),
+            turn_number: self.turn_counter,
+            user_input: input.to_string(),
+            all_inputs: self.input_history.clone(),
+            text_mode: self.text_mode.clone(),
+        }
+    }
+
+    pub fn apply_response(&mut self, raw_body: String) -> Result<String, String> {
+        let (response_type, display_text) = parse_response(&raw_body);
+
+        let turn = crate::session::turn::Turn {
+            number: self.turn_counter,
+            session_key: self.key.clone(),
+            timestamp: Local::now(),
+            user_input: self.input_history.last().cloned().unwrap_or_default(),
+            raw_request: serde_json::Value::Null,
+            raw_response: raw_body,
+            display_text: display_text.clone(),
+            response_type: response_type.clone(),
+            latency_ms: 0,
+            http_status: 0,
+        };
+
+        self.turns.push(turn);
+
+        match response_type {
+            crate::session::turn::ResponseType::Continue => self.state = SessionState::Active,
+            crate::session::turn::ResponseType::End => self.state = SessionState::Ended,
+            crate::session::turn::ResponseType::Error => {
+                self.state = SessionState::Error("Bad response from service".into());
+            }
+        }
+
+        Ok(display_text)
     }
 
     pub fn terminate(&mut self) {

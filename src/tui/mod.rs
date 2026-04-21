@@ -1,4 +1,5 @@
 pub mod app;
+pub mod pending;
 pub mod ui;
 
 use std::io;
@@ -14,9 +15,7 @@ use ratatui::{Terminal, backend::CrosstermBackend};
 use crate::config::SimConfig;
 use app::App;
 
-/// Initialise the terminal, run the render loop, restore on exit.
 pub fn run(config: SimConfig) -> anyhow::Result<()> {
-    // ── Setup terminal ────────────────────────────────────────────────────────
     enable_raw_mode()?;
     let mut stdout = io::stdout();
     execute!(stdout, EnterAlternateScreen, EnableMouseCapture)?;
@@ -25,11 +24,12 @@ pub fn run(config: SimConfig) -> anyhow::Result<()> {
     let mut terminal = Terminal::new(backend)?;
     let mut app = App::new(config);
 
-    // ── Render loop ───────────────────────────────────────────────────────────
     loop {
+        // Check if a background HTTP request has completed
+        app.poll_pending();
+
         terminal.draw(|f| ui::draw(f, &app))?;
 
-        // Poll with 250ms timeout — keeps UI live for timer updates
         if event::poll(Duration::from_millis(250))? {
             if let Event::Key(key) = event::read()? {
                 // ── If error panel is open, only scroll/close keys work ────────
@@ -48,33 +48,32 @@ pub fn run(config: SimConfig) -> anyhow::Result<()> {
                         _ => {}
                     }
                 } else {
+                    // ── Normal mode ───────────────────────────────────────────
                     match key.code {
-                        // ── Quit ──────────────────────────────────────────────────
+                        // Quit
                         KeyCode::Char('q') | KeyCode::Char('Q') => {
                             app.should_quit = true;
                         }
-
-                        // Ctrl-C also quits cleanly
                         KeyCode::Char('c') if key.modifiers == KeyModifiers::CONTROL => {
                             app.should_quit = true;
                         }
 
-                        // ── Dial ──────────────────────────────────────────────────
+                        // Dial
                         KeyCode::Char('d') | KeyCode::Char('D') => {
                             app.dial();
                         }
 
-                        // ── Send input ────────────────────────────────────────────
+                        // Send
                         KeyCode::Enter => {
                             app.send();
                         }
 
-                        // ── Terminate session ─────────────────────────────────────
+                        // Terminate
                         KeyCode::Char('t') | KeyCode::Char('T') => {
                             app.terminate();
                         }
 
-                        // ── Save log ──────────────────────────────────────────────
+                        // Save log
                         KeyCode::Char('s') | KeyCode::Char('S') => {
                             app.save_log();
                         }
@@ -84,9 +83,8 @@ pub fn run(config: SimConfig) -> anyhow::Result<()> {
                             app.toggle_errors();
                         }
 
-                        // ── Input editing ─────────────────────────────────────────
+                        // Input editing — only when session active
                         KeyCode::Char(c) => {
-                            // Only accept input when session is active
                             if app.session.as_ref().map(|s| s.is_active()).unwrap_or(false) {
                                 app.push_char(c);
                             } else {
@@ -98,7 +96,7 @@ pub fn run(config: SimConfig) -> anyhow::Result<()> {
                             app.pop_char();
                         }
 
-                        // ── Scroll log ────────────────────────────────────────────
+                        // Scroll event log
                         KeyCode::Up => app.scroll_log_up(1),
                         KeyCode::Down => app.scroll_log_down(1),
                         KeyCode::PageUp => app.scroll_log_up(5),
@@ -115,7 +113,6 @@ pub fn run(config: SimConfig) -> anyhow::Result<()> {
         }
     }
 
-    // ── Restore terminal ──────────────────────────────────────────────────────
     disable_raw_mode()?;
     execute!(
         terminal.backend_mut(),
