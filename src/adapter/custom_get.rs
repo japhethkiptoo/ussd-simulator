@@ -44,12 +44,14 @@ impl UssdAdapter for CustomGetAdapter {
             .build()
             .map_err(|e| format!("Failed to build HTTP client: {}", e))?;
 
+        let text_val = req.text_value();
+
         // ── Build query params ────────────────────────────────────────────────
         let params = [
             (self.fields.session_id.as_str(), req.session_key.as_str()),
             (self.fields.msisdn.as_str(), req.msisdn.as_str()),
             (self.fields.service_code.as_str(), req.service_code.as_str()),
-            (self.fields.input.as_str(), req.user_input.as_str()),
+            (self.fields.input.as_str(), text_val.as_str()),
         ];
 
         // Log what we sent
@@ -57,7 +59,7 @@ impl UssdAdapter for CustomGetAdapter {
             &self.fields.session_id:   req.session_key,
             &self.fields.msisdn:       req.msisdn,
             &self.fields.service_code: req.service_code,
-            &self.fields.input:        req.user_input,
+            &self.fields.input:        text_val,
         });
 
         // ── Add custom headers ────────────────────────────────────────────────

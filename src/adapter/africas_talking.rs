@@ -42,19 +42,21 @@ impl UssdAdapter for AfricasTalkingAdapter {
             .build()
             .map_err(|e| format!("Failed to build HTTP client: {}", e))?;
 
+        let text_val = req.text_value();
+
         // ── Build form body ───────────────────────────────────────────────────
         let mut form: HashMap<&str, &str> = HashMap::new();
         form.insert(&self.fields.session_id, &req.session_key);
         form.insert(&self.fields.msisdn, &req.msisdn);
         form.insert(&self.fields.service_code, &req.service_code);
-        form.insert(&self.fields.input, &req.user_input);
+        form.insert(&self.fields.input.as_str(), text_val.as_str());
 
         // Log the request payload
         let raw_request = serde_json::json!({
             &self.fields.session_id:   req.session_key,
             &self.fields.msisdn:       req.msisdn,
             &self.fields.service_code: req.service_code,
-            &self.fields.input:        req.user_input,
+            &self.fields.input:        text_val,
         });
 
         // ── Add custom headers ────────────────────────────────────────────────

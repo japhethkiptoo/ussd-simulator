@@ -184,6 +184,7 @@ impl App {
             self.config.msisdn.clone(),
             self.config.service_code.clone(),
             self.config.transport.timeout_secs,
+            self.config.transport.text_mode.clone(),
         );
 
         let result = session.dial(adapter.as_ref());

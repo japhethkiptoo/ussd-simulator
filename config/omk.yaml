@@ -1,0 +1,18 @@
+name: "OMK Demo"
+msisdn: "254724765149"
+service_code: "*123#"
+log_dir: "logs"
+
+transport:
+  adapter: africas_talking
+  url: "https://omk.ussd.wizglobal.co.ke/ussd"
+  timeout_secs: 30
+  text_mode: chained
+  headers:
+    Authorization: "Bearer your-token"
+  fields:
+    session_id: sessionId
+    msisdn: phoneNumber
+    input: text
+    service_code: serviceCode
+    response: response

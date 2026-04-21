@@ -68,6 +68,43 @@ impl Default for FieldMap {
     }
 }
 
+// ── Text mode — how the input field is built each turn ───────────────────────
+
+/// Controls how the `text` / `input` field is constructed on each turn.
+///
+/// Different USSD gateways have different conventions:
+///
+/// - `Latest`  — send only the current input e.g. "1", then "7654321"
+///               Use for: custom services that track state server-side
+///
+/// - `Chained` — concatenate all inputs with '*' e.g. "", then "1", then "1*7654321"
+///               Use for: Africa's Talking and most standard USSD gateways
+#[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TextMode {
+    Latest,
+    Chained,
+}
+
+impl Default for TextMode {
+    fn default() -> Self {
+        TextMode::Chained
+    }
+}
+
+impl std::fmt::Display for TextMode {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            TextMode::Latest => write!(f, "latest"),
+            TextMode::Chained => write!(f, "chained"),
+        }
+    }
+}
+
+fn default_text_mode() -> TextMode {
+    TextMode::Chained
+}
+
 // ── Transport config ──────────────────────────────────────────────────────────
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
@@ -76,6 +113,9 @@ pub struct TransportConfig {
     pub url: Option<String>,
     #[serde(default = "default_timeout")]
     pub timeout_secs: u64,
+    /// Controls how the text/input field is built: "chained" or "latest"
+    #[serde(default = "default_text_mode")]
+    pub text_mode: TextMode,
     /// Extra HTTP headers (e.g. Authorization, API keys)
     #[serde(default)]
     pub headers: HashMap<String, String>,
@@ -93,6 +133,7 @@ impl Default for TransportConfig {
             adapter: AdapterKind::Mock,
             url: None,
             timeout_secs: default_timeout(),
+            text_mode: TextMode::Chained,
             headers: HashMap::new(),
             fields: FieldMap::default(),
         }

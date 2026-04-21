@@ -81,6 +81,12 @@ fn draw_info_pane(f: &mut Frame, app: &App, area: Rect) {
         .map(|s| format!("{}s", s.elapsed_secs()))
         .unwrap_or_else(|| "—".into());
 
+    let inactive_str = app
+        .session
+        .as_ref()
+        .map(|s| format!("{}s", s.inactive_secs()))
+        .unwrap_or_else(|| "—".into());
+
     let adapter_str = app.config.transport.adapter.to_string();
     let key_short = truncate(&key_str, 20);
     let time_left_str = app
@@ -108,6 +114,7 @@ fn draw_info_pane(f: &mut Frame, app: &App, area: Rect) {
         labeled("Key", &key_short),
         labeled("Turns", &turns_str),
         labeled("Elapsed", &elapsed_str),
+        labeled("Idle", &inactive_str),
         labeled("Time left", &time_left_str),
         Line::from(""),
         Line::from(Span::styled(

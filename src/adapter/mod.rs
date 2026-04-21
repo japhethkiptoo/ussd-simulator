@@ -19,6 +19,24 @@ pub struct AdapterRequest {
     pub turn_number: u32,
     /// User input — empty string on first dial
     pub user_input: String,
+
+    /// All User inputs in-order
+    pub all_inputs: Vec<String>,
+
+    /// How build the text-field (chained | latest)
+    pub text_mode: crate::config::TextMode,
+}
+
+impl AdapterRequest {
+    pub fn text_value(&self) -> String {
+        match self.text_mode {
+            crate::config::TextMode::Chained => {
+                let chain: Vec<&str> = self.all_inputs.iter().map(|s| s.as_str()).collect();
+                chain.join("*")
+            }
+            crate::config::TextMode::Latest => self.user_input.clone(),
+        }
+    }
 }
 
 // ── Shared response output ────────────────────────────────────────────────────

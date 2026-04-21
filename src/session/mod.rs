@@ -2,6 +2,7 @@ pub mod key;
 pub mod turn;
 
 use crate::adapter::{AdapterRequest, UssdAdapter, into_turn};
+use crate::config::TextMode;
 use crate::session::turn::{ResponseType, Turn};
 use std::time::Instant;
 
@@ -24,11 +25,11 @@ pub enum SessionState {
 impl std::fmt::Display for SessionState {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            SessionState::Idle        => write!(f, "IDLE"),
-            SessionState::Active      => write!(f, "ACTIVE"),
-            SessionState::Ended       => write!(f, "ENDED"),
-            SessionState::TimedOut    => write!(f, "TIMED OUT"),
-            SessionState::Error(e)    => write!(f, "ERROR: {}", e),
+            SessionState::Idle => write!(f, "IDLE"),
+            SessionState::Active => write!(f, "ACTIVE"),
+            SessionState::Ended => write!(f, "ENDED"),
+            SessionState::TimedOut => write!(f, "TIMED OUT"),
+            SessionState::Error(e) => write!(f, "ERROR: {}", e),
         }
     }
 }
@@ -36,27 +37,43 @@ impl std::fmt::Display for SessionState {
 // ── Session ───────────────────────────────────────────────────────────────────
 
 pub struct Session {
-    pub key:          String,
-    pub msisdn:       String,
+    pub key: String,
+    pub msisdn: String,
     pub service_code: String,
-    pub state:        SessionState,
-    pub turns:        Vec<Turn>,
-    started_at:       Option<Instant>,
-    timeout_secs:     u64,
-    turn_counter:     u32,
+    pub state: SessionState,
+    pub turns: Vec<Turn>,
+    pub text_mode: TextMode,
+    started_at: Option<Instant>,
+    /// Reset on every turn — inactivity clock
+    last_activity_at: Option<Instant>,
+
+    timeout_secs: u64,
+    turn_counter: u32,
+
+    ///all inputs in-order
+    input_history: Vec<String>,
 }
 
 impl Session {
-    pub fn new(key: String, msisdn: String, service_code: String, timeout_secs: u64) -> Self {
+    pub fn new(
+        key: String,
+        msisdn: String,
+        service_code: String,
+        timeout_secs: u64,
+        text_mode: TextMode,
+    ) -> Self {
         Self {
             key,
             msisdn,
             service_code,
-            state:        SessionState::Idle,
-            turns:        Vec::new(),
-            started_at:   None,
+            state: SessionState::Idle,
+            turns: Vec::new(),
+            started_at: None,
+            last_activity_at: None,
             timeout_secs,
             turn_counter: 0,
+            text_mode,
+            input_history: Vec::new(),
         }
     }
 
@@ -69,7 +86,9 @@ impl Session {
         }
         self.turns.clear();
         self.turn_counter = 0;
+        self.input_history.clear();
         self.started_at = Some(Instant::now());
+        self.last_activity_at = Some(Instant::now());
         self.state = SessionState::Active;
         self.execute_turn("", adapter)
     }
@@ -94,7 +113,8 @@ impl Session {
     // ── Accessors ─────────────────────────────────────────────────────────────
 
     pub fn current_display(&self) -> &str {
-        self.turns.last()
+        self.turns
+            .last()
             .map(|t| t.display_text.as_str())
             .unwrap_or("")
     }
@@ -107,6 +127,13 @@ impl Session {
         self.started_at.map(|s| s.elapsed().as_secs()).unwrap_or(0)
     }
 
+    /// Seconds since the last turn — the inactivity clock
+    pub fn inactive_secs(&self) -> u64 {
+        self.last_activity_at
+            .map(|s| s.elapsed().as_secs())
+            .unwrap_or(0)
+    }
+
     pub fn time_left_secs(&self) -> u64 {
         self.timeout_secs.saturating_sub(self.elapsed_secs())
     }
@@ -116,7 +143,10 @@ impl Session {
     }
 
     pub fn is_done(&self) -> bool {
-        matches!(self.state, SessionState::Ended | SessionState::TimedOut | SessionState::Error(_))
+        matches!(
+            self.state,
+            SessionState::Ended | SessionState::TimedOut | SessionState::Error(_)
+        )
     }
 
     // ── Internal ──────────────────────────────────────────────────────────────
@@ -124,12 +154,19 @@ impl Session {
     fn execute_turn(&mut self, input: &str, adapter: &dyn UssdAdapter) -> Result<String, String> {
         self.turn_counter += 1;
 
+        // Reset inactivity clock on every turn
+        self.last_activity_at = Some(Instant::now());
+
+        self.input_history.push(input.to_string());
+
         let req = AdapterRequest {
-            session_key:  self.key.clone(),
-            msisdn:       self.msisdn.clone(),
+            session_key: self.key.clone(),
+            msisdn: self.msisdn.clone(),
             service_code: self.service_code.clone(),
-            turn_number:  self.turn_counter,
-            user_input:   input.to_string(),
+            turn_number: self.turn_counter,
+            user_input: input.to_string(),
+            all_inputs: self.input_history.clone(),
+            text_mode: self.text_mode.clone(),
         };
 
         let res = adapter.execute(&req).map_err(|e| {
@@ -145,8 +182,8 @@ impl Session {
 
         match rtype {
             ResponseType::Continue => self.state = SessionState::Active,
-            ResponseType::End      => self.state = SessionState::Ended,
-            ResponseType::Error    => {
+            ResponseType::End => self.state = SessionState::Ended,
+            ResponseType::Error => {
                 self.state = SessionState::Error("Bad response from service".into());
             }
         }
@@ -155,7 +192,7 @@ impl Session {
     }
 
     fn check_timeout(&mut self) -> bool {
-        if let Some(start) = self.started_at {
+        if let Some(start) = self.last_activity_at {
             if start.elapsed().as_secs() >= self.timeout_secs {
                 self.state = SessionState::TimedOut;
                 return true;
@@ -176,25 +213,47 @@ mod tests {
 
     fn make_flow() -> MockFlow {
         let mut nodes = HashMap::new();
-        nodes.insert("main".into(), MockNode {
-            text: "CON Main Menu\n1. Balance\n2. Exit".into(),
-            options: [("1","balance"),("2","bye")]
-                .iter().map(|(k,v)|(k.to_string(),v.to_string())).collect(),
-        });
-        nodes.insert("balance".into(), MockNode {
-            text: "CON Balance: KES 100\n0. Back".into(),
-            options: [("0","main")]
-                .iter().map(|(k,v)|(k.to_string(),v.to_string())).collect(),
-        });
-        nodes.insert("bye".into(), MockNode {
-            text: "END Goodbye!".into(),
-            options: HashMap::new(),
-        });
-        MockFlow { entry: "main".into(), nodes }
+        nodes.insert(
+            "main".into(),
+            MockNode {
+                text: "CON Main Menu\n1. Balance\n2. Exit".into(),
+                options: [("1", "balance"), ("2", "bye")]
+                    .iter()
+                    .map(|(k, v)| (k.to_string(), v.to_string()))
+                    .collect(),
+            },
+        );
+        nodes.insert(
+            "balance".into(),
+            MockNode {
+                text: "CON Balance: KES 100\n0. Back".into(),
+                options: [("0", "main")]
+                    .iter()
+                    .map(|(k, v)| (k.to_string(), v.to_string()))
+                    .collect(),
+            },
+        );
+        nodes.insert(
+            "bye".into(),
+            MockNode {
+                text: "END Goodbye!".into(),
+                options: HashMap::new(),
+            },
+        );
+        MockFlow {
+            entry: "main".into(),
+            nodes,
+        }
     }
 
     fn make_session() -> Session {
-        Session::new("SIM-TEST-0001".into(), "254700000000".into(), "*123#".into(), 120)
+        Session::new(
+            "SIM-TEST-0001".into(),
+            "254700000000".into(),
+            "*123#".into(),
+            120,
+            TextMode::Chained,
+        )
     }
 
     #[test]

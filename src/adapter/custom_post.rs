@@ -49,12 +49,14 @@ impl UssdAdapter for CustomPostAdapter {
             .build()
             .map_err(|e| format!("Failed to build HTTP client: {}", e))?;
 
+        let text_val = req.text_value();
+
         // ── Build JSON body ───────────────────────────────────────────────────
         let body = json!({
             &self.fields.session_id:   req.session_key,
             &self.fields.msisdn:       req.msisdn,
             &self.fields.service_code: req.service_code,
-            &self.fields.input:        req.user_input,
+            &self.fields.input:        text_val,
         });
 
         // ── Add custom headers ────────────────────────────────────────────────

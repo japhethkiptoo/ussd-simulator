@@ -130,6 +130,7 @@ mod tests {
             "254700000000".into(),
             "*123#".into(),
             120,
+            crate::config::TextMode::Chained,
         );
         sess.dial(&adapter).unwrap();
         sess.send("1", &adapter).unwrap();
