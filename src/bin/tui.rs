@@ -1,9 +1,9 @@
-mod adapter;
-mod config;
-mod config_picker;
-mod log;
-mod session;
-mod tui;
+//! Terminal frontend — the original simulator binary.
+//!
+//! Picks a config from `config/` (or falls back to the built-in demo) and hands
+//! it to the ratatui render loop.
+
+use ussd_simulator::{config_picker, tui};
 
 fn main() {
     let config = match config_picker::pick("config") {

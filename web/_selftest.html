@@ -1,0 +1,196 @@
+<!DOCTYPE html>
+<html><head><meta charset="utf-8"><title>drive</title></head>
+<body>
+<pre id="out">running</pre>
+<iframe id="f" src="./index.html" width="1400" height="900"></iframe>
+<script type="module">
+const wait = (ms) => new Promise((r) => setTimeout(r, ms));
+const lines = [];
+const log = (name, ok, extra) => lines.push(`${ok ? 'ok  ' : 'FAIL'} ${name}${extra !== undefined && !ok ? ` — ${extra}` : ''}`);
+const skip = (name, why) => lines.push(`skip ${name} — ${why}`);
+
+// The HTTP-adapter checks need scripts/mock-gateway.py running. It is optional:
+// without it those checks are skipped rather than failed.
+const GATEWAY = 'http://127.0.0.1:8788/ussd';
+const gatewayUp = await fetch('http://127.0.0.1:8788/health')
+  .then((r) => r.ok)
+  .catch(() => false);
+
+/** Poll until `check()` holds, for turns that go out over the network. */
+const until = async (check, ms = 5000) => {
+  for (let i = 0; i * 50 < ms; i++) {
+    if (check()) return true;
+    await wait(50);
+  }
+  return false;
+};
+
+const f = document.getElementById('f');
+f.addEventListener('load', async () => {
+  const d = f.contentDocument;
+  const $ = (id) => d.getElementById(id);
+
+  try {
+    // wait for wasm boot + initial validation
+    for (let i = 0; i < 40 && $('flow-issues').children.length === 0; i++) await wait(100);
+
+    log('booted (no boot error)', $('boot-error').hidden === true);
+    log('dial enabled after validation', $('btn-dial').disabled === false);
+
+    // ── dial ──
+    $('btn-dial').click();
+    await wait(200);
+    log('screen shows welcome', $('p-screen').textContent.includes('Welcome to SimBank'), $('p-screen').textContent.slice(0, 40));
+    log('status ACTIVE', $('i-status').textContent === 'ACTIVE', $('i-status').textContent);
+    log('badge CON', $('p-badge').textContent === 'CON', $('p-badge').textContent);
+    log('session key rendered', /^SIM-\d{8}-/.test($('i-key').textContent), $('i-key').textContent);
+    log('event log has 1 entry', $('event-log').children.length === 1, $('event-log').children.length);
+    log('input enabled', $('p-input').disabled === false);
+    log('download buttons enabled', $('btn-jsonl').disabled === false);
+
+    // ── send "1" ──
+    $('p-input').value = '1';
+    $('btn-send').click();
+    await wait(200);
+    log('screen shows Account Services', $('p-screen').textContent.includes('Account Services'), $('p-screen').textContent.slice(0, 40));
+    log('turns = 2', $('i-turns').textContent === '2', $('i-turns').textContent);
+    log('event log has 2 entries', $('event-log').children.length === 2, $('event-log').children.length);
+    log('input cleared after send', $('p-input').value === '', JSON.stringify($('p-input').value));
+
+    // ── Enter key path ──
+    $('p-input').value = '1';
+    $('p-input').dispatchEvent(new f.contentWindow.KeyboardEvent('keydown', { key: 'Enter', bubbles: true }));
+    await wait(200);
+    log('Enter key sends', $('p-screen').textContent.includes('Balance'), $('p-screen').textContent.slice(0, 40));
+
+    // ── invalid input surfaces as an error, not a crash ──
+    const errsBefore = Number($('error-count').textContent);
+    $('p-input').value = '77';
+    $('btn-send').click();
+    await wait(200);
+    log('invalid input increments error count', Number($('error-count').textContent) > errsBefore, $('error-count').textContent);
+    log('error panel visible', $('error-panel').hidden === false);
+    log('error text mentions invalid input', /Invalid input/.test($('error-list').textContent), $('error-list').textContent.slice(0, 60));
+
+    // ── flow editor rejects broken YAML ──
+    const good = $('f-flow').value;
+    $('f-flow').value = 'entry: main\nnodes:\n  main:\n    text: "CON Hi"\n    options:\n      "1": ghost\n';
+    $('f-flow').dispatchEvent(new f.contentWindow.Event('input', { bubbles: true }));
+    await wait(500);
+    log('dangling target disables dial', $('btn-dial').disabled === true);
+    log('issue lists undefined node', /undefined node 'ghost'/.test($('flow-issues').textContent), $('flow-issues').textContent.slice(0, 80));
+
+    $('f-flow').value = 'not: valid: yaml: [';
+    $('f-flow').dispatchEvent(new f.contentWindow.Event('input', { bubbles: true }));
+    await wait(500);
+    log('YAML parse error shown', $('flow-issues').textContent.length > 0 && $('btn-dial').disabled === true);
+
+    // restore
+    $('f-flow').value = good;
+    $('f-flow').dispatchEvent(new f.contentWindow.Event('input', { bubbles: true }));
+    await wait(500);
+    log('valid flow re-enables dial', $('btn-dial').disabled === false, $('flow-issues').textContent.slice(0, 60));
+
+    // ── adapter switching and the URL requirement ──
+    const setAdapter = async (kind) => {
+      $('f-adapter').value = kind;
+      $('f-adapter').dispatchEvent(new f.contentWindow.Event('change', { bubbles: true }));
+      await wait(150);
+    };
+    const setUrl = async (url) => {
+      $('f-url').value = url;
+      $('f-url').dispatchEvent(new f.contentWindow.Event('input', { bubbles: true }));
+      await wait(150);
+    };
+
+    await setAdapter('africas_talking');
+    log('http adapter with no URL disables dial', $('btn-dial').disabled === true);
+    log('http adapter shows the URL warning', $('adapter-warn').hidden === false && /Set a URL/.test($('adapter-warn').textContent), $('adapter-warn').textContent.slice(0, 60));
+
+    await setUrl(GATEWAY);
+    log('a URL enables dial', $('btn-dial').disabled === false);
+    log('warning becomes the CORS note', /CORS/.test($('adapter-warn').textContent), $('adapter-warn').textContent.slice(0, 60));
+
+    // ── real HTTP turns, against scripts/mock-gateway.py ──
+    if (!gatewayUp) {
+      skip('http round trip', 'mock-gateway.py is not running on 127.0.0.1:8788');
+    } else {
+      for (const kind of ['africas_talking', 'custom_post', 'custom_get']) {
+        await setAdapter(kind);
+        await setUrl(GATEWAY);
+        $('event-log').replaceChildren();
+        $('btn-dial').click();
+
+        const dialled = await until(() => $('p-screen').textContent.includes('Test gateway'));
+        log(`${kind}: dial reaches the gateway`, dialled, $('p-screen').textContent.slice(0, 60));
+        log(`${kind}: status ACTIVE`, $('i-status').textContent === 'ACTIVE', $('i-status').textContent);
+        log(`${kind}: log entry shows HTTP 200`, /HTTP 200/.test($('event-log').textContent), $('event-log').textContent.slice(0, 120));
+        log(`${kind}: raw request carries the session key`, new RegExp($('i-key').textContent).test($('event-log').textContent));
+
+        $('p-input').value = '1';
+        $('btn-send').click();
+        const ended = await until(() => $('p-screen').textContent.includes('Balance: KES'));
+        log(`${kind}: send advances to END`, ended, $('p-screen').textContent.slice(0, 60));
+        log(`${kind}: badge END`, $('p-badge').textContent === 'END', $('p-badge').textContent);
+        log(`${kind}: input disabled after END`, $('p-input').disabled === true);
+      }
+
+      // Latency should be measured, not left at the mock's zero.
+      log('http turn records latency', /\d+ms/.test($('event-log').textContent), $('event-log').textContent.slice(0, 120));
+
+      // ── in-flight state and the request timeout ──
+      await setAdapter('africas_talking');
+      await setUrl(`${GATEWAY}?delay=3`);
+      $('f-timeout').value = '1';
+      $('f-timeout').dispatchEvent(new f.contentWindow.Event('input', { bubbles: true }));
+      await wait(100);
+
+      const errsBeforeTimeout = Number($('error-count').textContent);
+      $('btn-dial').click();
+      await wait(300);
+      log('pending badge while the request is out', $('p-badge').textContent === '•••', $('p-badge').textContent);
+      log('dial locked while the request is out', $('btn-dial').disabled === true);
+      log('hint says it is waiting', /Waiting/.test($('p-hint').textContent), $('p-hint').textContent);
+
+      const gaveUp = await until(() => Number($('error-count').textContent) > errsBeforeTimeout, 6000);
+      log('slow request times out', gaveUp, $('error-count').textContent);
+      log('timeout says so', /Timed out after 1s/.test($('error-list').textContent), $('error-list').textContent.slice(0, 80));
+      log('pending badge clears after the timeout', $('p-badge').textContent !== '•••', $('p-badge').textContent);
+
+      $('f-timeout').value = '30';
+      $('f-timeout').dispatchEvent(new f.contentWindow.Event('input', { bubbles: true }));
+      await wait(100);
+    }
+
+    // ── an unreachable endpoint reports why, and does not wedge the UI ──
+    await setAdapter('custom_post');
+    await setUrl('http://127.0.0.1:1/ussd');
+    const errorsBefore = Number($('error-count').textContent);
+    $('btn-dial').click();
+    const failed = await until(() => Number($('error-count').textContent) > errorsBefore);
+    log('unreachable endpoint reports an error', failed, $('error-count').textContent);
+    log('error explains the likely cause', /Could not reach|Timed out/.test($('error-list').textContent), $('error-list').textContent.slice(0, 80));
+    log('dial is usable again after a failure', $('btn-dial').disabled === false);
+    log('failed dial ends in ERROR', /ERROR/.test($('i-status').textContent), $('i-status').textContent);
+
+    await setAdapter('mock');
+    await setUrl('');
+    log('back to mock re-enables dial', $('btn-dial').disabled === false);
+
+    // ── terminate (also stops the ticker so the page can settle) ──
+    $('btn-dial').click();
+    await wait(200);
+    $('btn-terminate').click();
+    await wait(200);
+    log('terminate sets ENDED', $('i-status').textContent === 'ENDED', $('i-status').textContent);
+    log('terminate disables input', $('p-input').disabled === true);
+  } catch (e) {
+    lines.push(`THREW ${e && e.message ? e.message : String(e)}`);
+  }
+
+  const fails = lines.filter((l) => !l.startsWith('ok')).length;
+  document.getElementById('out').textContent =
+    lines.join('\n') + `\n\n${lines.length - fails} passed, ${fails} failed`;
+});
+</script>
+</body></html>

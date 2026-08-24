@@ -1,11 +1,8 @@
 use crate::session::Session;
-use anyhow::Result;
 use serde_json::json;
-use std::fs::File;
-use std::io::{BufWriter, Write};
-use std::path::Path;
+use std::io::{self, Write};
 
-/// Write one JSON line per turn to `path`.
+/// Render one JSON line per turn.
 ///
 /// Each line is a self-contained JSON object — easy to stream,
 /// grep, or load into any log analysis tool.
@@ -13,7 +10,6 @@ use std::path::Path;
 /// Example line:
 /// {
 ///   "session_key": "SIM-20240418-0000-a3f91c",
-///   "session_name": "SimBank Demo",
 ///   "msisdn": "254712000000",
 ///   "service_code": "*123#",
 ///   "turn": 2,
@@ -27,10 +23,16 @@ use std::path::Path;
 ///   "latency_ms": 142,
 ///   "http_status": 200
 /// }
-pub fn write(path: &Path, session: &Session) -> Result<()> {
-    let file = File::create(path)?;
-    let mut writer = BufWriter::new(file);
+pub fn render(session: &Session) -> String {
+    let mut buf: Vec<u8> = Vec::new();
+    // Writing into a Vec cannot fail, and every byte written is valid UTF-8.
+    let _ = render_into(&mut buf, session);
+    String::from_utf8_lossy(&buf).into_owned()
+}
 
+/// Streaming form of [`render`] — used by the native `LogStore` to write
+/// straight to a file without buffering the whole log in memory.
+pub fn render_into<W: Write>(w: &mut W, session: &Session) -> io::Result<()> {
     for turn in &session.turns {
         let line = json!({
             "session_key":   session.key,
@@ -49,11 +51,10 @@ pub fn write(path: &Path, session: &Session) -> Result<()> {
             "http_status":   turn.http_status,
         });
 
-        writeln!(writer, "{}", line)?;
+        writeln!(w, "{}", line)?;
     }
 
-    writer.flush()?;
-    Ok(())
+    w.flush()
 }
 
 // ── Tests ─────────────────────────────────────────────────────────────────────
@@ -65,7 +66,6 @@ mod tests {
     use crate::config::{MockFlow, MockNode};
     use crate::session::Session;
     use std::collections::HashMap;
-    use tempfile::NamedTempFile;
 
     fn make_session_with_turns() -> Session {
         let mut nodes = HashMap::new();
@@ -106,19 +106,14 @@ mod tests {
     #[test]
     fn writes_one_line_per_turn() {
         let sess = make_session_with_turns();
-        let tmp = NamedTempFile::new().unwrap();
-        write(tmp.path(), &sess).unwrap();
-        let content = std::fs::read_to_string(tmp.path()).unwrap();
-        let lines: Vec<&str> = content.lines().collect();
-        assert_eq!(lines.len(), 2);
+        let content = render(&sess);
+        assert_eq!(content.lines().count(), 2);
     }
 
     #[test]
     fn each_line_is_valid_json() {
         let sess = make_session_with_turns();
-        let tmp = NamedTempFile::new().unwrap();
-        write(tmp.path(), &sess).unwrap();
-        let content = std::fs::read_to_string(tmp.path()).unwrap();
+        let content = render(&sess);
         for line in content.lines() {
             let parsed: serde_json::Value = serde_json::from_str(line).unwrap();
             assert_eq!(parsed["session_key"], "SIM-TEST-LOG");
@@ -128,13 +123,19 @@ mod tests {
     #[test]
     fn turn_fields_are_correct() {
         let sess = make_session_with_turns();
-        let tmp = NamedTempFile::new().unwrap();
-        write(tmp.path(), &sess).unwrap();
-        let content = std::fs::read_to_string(tmp.path()).unwrap();
+        let content = render(&sess);
         let first: serde_json::Value =
             serde_json::from_str(content.lines().next().unwrap()).unwrap();
         assert_eq!(first["turn"], 1);
         assert_eq!(first["direction"], "DIAL");
         assert_eq!(first["response_type"], "CON");
+    }
+
+    #[test]
+    fn render_matches_streaming_form() {
+        let sess = make_session_with_turns();
+        let mut buf: Vec<u8> = Vec::new();
+        render_into(&mut buf, &sess).unwrap();
+        assert_eq!(render(&sess), String::from_utf8(buf).unwrap());
     }
 }

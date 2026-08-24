@@ -1,47 +1,15 @@
+//! Session logging.
+//!
+//! Both formats render to a `String`, which is what the browser build hands to
+//! a download. The native build streams the same bytes to disk via [`LogStore`],
+//! so a transcript saved from the terminal and one saved from the browser are
+//! byte-identical for the same session.
+
 pub mod jsonl;
 pub mod transcript;
 
-use crate::session::Session;
-use anyhow::Result;
-use std::fs;
-use std::path::PathBuf;
+#[cfg(feature = "native")]
+mod store;
 
-/// Owns all logging for one session.
-/// Creates the log directory and delegates to the two writers.
-pub struct LogStore {
-    /// Base directory e.g. "logs"
-    dir: PathBuf,
-}
-
-impl LogStore {
-    pub fn new(dir: &str) -> Result<Self> {
-        let path = PathBuf::from(dir);
-        fs::create_dir_all(&path)?;
-        Ok(Self { dir: path })
-    }
-
-    /// Write both log files for a completed session.
-    ///
-    /// Produces:
-    ///   logs/{session_key}.jsonl   — one JSON line per turn
-    ///   logs/{session_key}.txt     — human-readable transcript
-    pub fn write(&self, session: &Session) -> Result<LogPaths> {
-        let jsonl_path = self.dir.join(format!("{}.jsonl", session.key));
-        let txt_path = self.dir.join(format!("{}.txt", session.key));
-
-        jsonl::write(&jsonl_path, session)?;
-        transcript::write(&txt_path, session)?;
-
-        Ok(LogPaths {
-            jsonl: jsonl_path.to_string_lossy().to_string(),
-            txt: txt_path.to_string_lossy().to_string(),
-        })
-    }
-}
-
-/// Paths of the files that were written.
-#[derive(Debug)]
-pub struct LogPaths {
-    pub jsonl: String,
-    pub txt: String,
-}
+#[cfg(feature = "native")]
+pub use store::{LogPaths, LogStore};

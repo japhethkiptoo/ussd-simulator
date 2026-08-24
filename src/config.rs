@@ -171,10 +171,23 @@ pub struct SimConfig {
 }
 
 impl SimConfig {
+    /// Parse a config from YAML text. The browser build uses this directly,
+    /// since it has no filesystem to read from.
+    pub fn from_yaml_str(text: &str) -> Result<Self> {
+        let cfg: SimConfig = serde_yaml::from_str(text)?;
+        Ok(cfg)
+    }
+
+    /// Serialise back to YAML — lets the browser export a config that drops
+    /// straight into `config/` for the terminal build to use.
+    pub fn to_yaml(&self) -> Result<String> {
+        Ok(serde_yaml::to_string(self)?)
+    }
+
+    #[cfg(feature = "native")]
     pub fn from_file(path: &str) -> Result<Self> {
         let text = std::fs::read_to_string(path)?;
-        let cfg: SimConfig = serde_yaml::from_str(&text)?;
-        Ok(cfg)
+        Self::from_yaml_str(&text)
     }
 
     pub fn log_dir(&self) -> String {

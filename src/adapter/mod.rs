@@ -1,7 +1,17 @@
-pub mod africas_talking;
-pub mod custom_get;
-pub mod custom_post;
 pub mod mock;
+
+// These HTTP adapters use reqwest, which has no blocking client on wasm32.
+// The browser reaches the same endpoints through `fetch` instead — see
+// `web_http`, which covers all three kinds in one adapter.
+#[cfg(feature = "native")]
+pub mod africas_talking;
+#[cfg(feature = "native")]
+pub mod custom_get;
+#[cfg(feature = "native")]
+pub mod custom_post;
+
+#[cfg(target_arch = "wasm32")]
+pub mod web_http;
 
 use crate::session::turn::{Turn, parse_response};
 use chrono::Local;
@@ -31,7 +41,10 @@ impl AdapterRequest {
     pub fn text_value(&self) -> String {
         match self.text_mode {
             crate::config::TextMode::Chained => {
-                let chain: Vec<&str> = self.all_inputs.iter().map(|s| s.as_str()).collect();
+                let chain: Vec<&str> = self.all_inputs.iter()
+                    .filter(|s| !s.is_empty())
+                    .map(|s| s.as_str())
+                    .collect();
                 chain.join("*")
             }
             crate::config::TextMode::Latest => self.user_input.clone(),

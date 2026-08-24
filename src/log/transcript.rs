@@ -1,10 +1,7 @@
 use crate::session::Session;
-use anyhow::Result;
-use std::fs::File;
-use std::io::{BufWriter, Write};
-use std::path::Path;
+use std::io::{self, Write};
 
-/// Write a human-readable session transcript to `path`.
+/// Render a human-readable session transcript.
 ///
 /// Example output:
 ///
@@ -31,10 +28,16 @@ use std::path::Path;
 ///             1. Balance
 /// ...
 /// ════════════════════════════════════════════════════
-pub fn write(path: &Path, session: &Session) -> Result<()> {
-    let file = File::create(path)?;
-    let mut w = BufWriter::new(file);
+pub fn render(session: &Session) -> String {
+    let mut buf: Vec<u8> = Vec::new();
+    // Writing into a Vec cannot fail, and every byte written is valid UTF-8.
+    let _ = render_into(&mut buf, session);
+    String::from_utf8_lossy(&buf).into_owned()
+}
 
+/// Streaming form of [`render`] — used by the native `LogStore` to write
+/// straight to a file without buffering the whole transcript in memory.
+pub fn render_into<W: Write>(w: &mut W, session: &Session) -> io::Result<()> {
     // ── Header ────────────────────────────────────────────────────────────────
     writeln!(w, "{}", "═".repeat(52))?;
     writeln!(w, "USSD SESSION TRANSCRIPT")?;
@@ -86,8 +89,7 @@ pub fn write(path: &Path, session: &Session) -> Result<()> {
     writeln!(w)?;
     writeln!(w, "{}", "═".repeat(52))?;
 
-    w.flush()?;
-    Ok(())
+    w.flush()
 }
 
 // ── Tests ─────────────────────────────────────────────────────────────────────
@@ -99,7 +101,6 @@ mod tests {
     use crate::config::{MockFlow, MockNode};
     use crate::session::Session;
     use std::collections::HashMap;
-    use tempfile::NamedTempFile;
 
     fn make_session_with_turns() -> Session {
         let mut nodes = HashMap::new();
@@ -139,30 +140,29 @@ mod tests {
 
     #[test]
     fn transcript_contains_session_key() {
-        let sess = make_session_with_turns();
-        let tmp = NamedTempFile::new().unwrap();
-        write(tmp.path(), &sess).unwrap();
-        let content = std::fs::read_to_string(tmp.path()).unwrap();
+        let content = render(&make_session_with_turns());
         assert!(content.contains("SIM-TEST-TXT"));
     }
 
     #[test]
     fn transcript_contains_all_turns() {
-        let sess = make_session_with_turns();
-        let tmp = NamedTempFile::new().unwrap();
-        write(tmp.path(), &sess).unwrap();
-        let content = std::fs::read_to_string(tmp.path()).unwrap();
+        let content = render(&make_session_with_turns());
         assert!(content.contains("[Turn 1]"));
         assert!(content.contains("[Turn 2]"));
     }
 
     #[test]
     fn transcript_shows_response_type() {
-        let sess = make_session_with_turns();
-        let tmp = NamedTempFile::new().unwrap();
-        write(tmp.path(), &sess).unwrap();
-        let content = std::fs::read_to_string(tmp.path()).unwrap();
+        let content = render(&make_session_with_turns());
         assert!(content.contains("[CON]"));
         assert!(content.contains("[END]"));
+    }
+
+    #[test]
+    fn render_matches_streaming_form() {
+        let sess = make_session_with_turns();
+        let mut buf: Vec<u8> = Vec::new();
+        render_into(&mut buf, &sess).unwrap();
+        assert_eq!(render(&sess), String::from_utf8(buf).unwrap());
     }
 }

@@ -95,9 +95,9 @@ cargo build --release --target x86_64-unknown-linux-gnu
 cargo build --release --target aarch64-apple-darwin
 cargo build --release --target x86_64-apple-darwin
 lipo -create \
-  target/aarch64-apple-darwin/release/ussd_simulator \
-  target/x86_64-apple-darwin/release/ussd_simulator \
-  -output ussd_simulator
+  target/aarch64-apple-darwin/release/ussd-simulator \
+  target/x86_64-apple-darwin/release/ussd-simulator \
+  -output ussd-simulator
 ```
 
 ### Run
@@ -110,9 +110,139 @@ cargo run
 cargo run -- config/demo.yaml
 
 # Release binary
-./target/aarch64-apple-darwin/release/ussd_simulator
-./target/aarch64-apple-darwin/release/ussd_simulator config/my_service.yaml
+./target/aarch64-apple-darwin/release/ussd-simulator
+./target/aarch64-apple-darwin/release/ussd-simulator config/my_service.yaml
 ```
+
+---
+
+## Browser Build (WebAssembly)
+
+The same engine also compiles to WebAssembly and runs entirely in a browser tab —
+no server, no backend, nothing to install for the person using it. Point a QA lead
+at a URL and they can design a flow and click through it.
+
+> **For the people using it:** [`docs/USER_GUIDE.md`](docs/USER_GUIDE.md) — a
+> plain-language walkthrough with no Rust, no build steps, and no jargon. Send that
+> to testers and QA; the rest of this section is for whoever deploys it.
+
+**Mock flows and real gateways both work.** Mock flows run offline in the tab. The
+three HTTP adapters dial out over the browser's own `fetch`, using the same request
+shapes the terminal build sends — so a session dialled in the browser is the same
+session the TUI would have run. Configs move between the two as YAML.
+
+```
+browser: author flow ──Export YAML──> config/my_service.yaml
+                                            │
+                                            ├──> TUI, mock adapter: same flow, offline
+                                            └──> TUI, HTTP adapter: real gateway
+```
+
+**The one catch is the browser's own rules, not the simulator's.** A page may only
+call an endpoint that opts in with CORS headers, and an `https://` page may not call
+`http://` at all. So dialling a real gateway from the browser needs one of:
+
+- **the service sends CORS headers** — `Access-Control-Allow-Origin` for this
+  origin, plus `Access-Control-Allow-Headers` if you set a custom header. Easiest
+  when the service is yours and the environment is staging.
+- **a same-origin proxy path** — put the gateway under the simulator's own origin
+  and there is nothing to allow. `scripts/serve-web.py --proxy https://your-service`
+  does this locally; [`deploy/nginx.conf`](deploy/nginx.conf) has a commented `/gw/`
+  block for a deployment. The config's URL becomes a path: `/gw/ussd`.
+- **the terminal build** — no such restrictions apply there.
+
+When a request is refused the error panel says which of these is the likely cause;
+the browser itself reports every one of them as an indistinguishable
+`TypeError: Failed to fetch`.
+
+### Build
+
+```bash
+rustup target add wasm32-unknown-unknown
+cargo install wasm-pack
+
+./scripts/build-web.sh          # release build into web/pkg
+./scripts/build-web.sh --dev    # faster, larger, better panic messages
+```
+
+The docroot is `web/` — a directory of static files. To try it locally, see
+[Running it locally](#running-it-locally) below.
+
+### Deploy
+
+Copy `web/` to an nginx docroot; see [`deploy/nginx.conf`](deploy/nginx.conf) for a
+server block. Two things bite if you roll your own:
+
+- **`.wasm` must be served as `application/wasm`** or the browser refuses to
+  stream-compile it.
+- **The CSP must include `'wasm-unsafe-eval'`.** A bare `default-src 'self'` blocks
+  WebAssembly instantiation outright and you get only the boot error.
+
+Bundle size is roughly 240 KB gzipped, all of it cacheable.
+
+### What the browser build gives you
+
+- **Live sessions against a real service** — pick an adapter other than `mock`,
+  give it a URL, and Dial goes out over `fetch`. Turns show latency and HTTP
+  status, requests are bounded by the config's timeout, and a slow or unreachable
+  service is reported rather than left spinning.
+- **Flow editor** — YAML for the `mock_flow` section, validated as you type:
+  dangling option targets, unreachable nodes, and text missing the `CON `/`END `
+  prefix. Dialling is blocked while the flow has errors.
+- **Phone screen** — monospace handset with live `CON`/`END` badge, usable on a
+  phone in portrait.
+- **Event log** — turn by turn, with the raw request payload expandable per turn.
+- **Error panel** — a rejected menu selection is reported, never silently dropped.
+- **Config manager** — saved configs in `localStorage`, with YAML import/export.
+  Exported YAML is the same document the TUI reads.
+- **Log downloads** — `.jsonl` and `.txt`, byte-identical to what the TUI writes
+  for the same session, with the same `SIM-…` filenames.
+
+Config fields are split into **Simulation** (MSISDN, service code, timeout) and
+**Target gateway** (adapter, URL, headers). Both groups are live, and both export to
+YAML unchanged.
+
+### Running it locally
+
+```bash
+./scripts/serve-web.py                                    # mock flows
+./scripts/serve-web.py --proxy https://ussd.example.com   # + a real service on /gw/
+```
+
+The proxy is what makes a real service dialable from a browser that would otherwise
+be stopped by CORS: everything under `/gw/` is forwarded to the upstream with the
+method and body intact, so set the config's URL to `/gw/ussd`. Development only —
+localhost, no auth, and whoever reaches it reaches the upstream.
+
+`scripts/mock-gateway.py` is the other half: a throwaway USSD service that answers
+all three adapter contracts on one URL and sends the CORS headers a browser needs,
+for checking the wiring without arranging access to a real gateway.
+
+```bash
+./scripts/mock-gateway.py                # http://127.0.0.1:8788/ussd
+./scripts/mock-gateway.py --delay 1.5    # slow, to see the pending state
+```
+
+Point any adapter at `http://127.0.0.1:8788/ussd` and dial. Adding `?delay=3` to
+the URL slows one request, which is how to watch a timeout happen.
+
+### Self-test
+
+`web/_selftest.html` drives the real UI in an iframe — dial, send, invalid input,
+flow validation, HTTP turns through all three adapters, request timeout, unreachable
+endpoint, terminate — and prints a pass/fail list.
+
+```bash
+node scripts/run-selftest.mjs
+```
+
+That starts the static server and the mock gateway, drives headless Chrome over the
+DevTools protocol, prints the list, and exits non-zero on any failure. To watch it
+in a real browser instead, serve `web/` and open `_selftest.html`; the HTTP checks
+skip themselves if the mock gateway is not running.
+
+It is a development harness, not part of the app — `deploy/nginx.conf` denies
+`/_*` so it stays inert even if the whole directory is copied to a docroot.
 
 ---
 
@@ -121,7 +251,7 @@ cargo run -- config/demo.yaml
 Place `.yaml` files in the `config/` directory next to your binary:
 
 ```
-ussd_simulator          ← the binary
+ussd-simulator          ← the binary
 config/
   demo.yaml             ← offline mock demo, works with no network
   staging.yaml          ← points at your staging gateway
@@ -133,7 +263,7 @@ logs/                   ← auto-created, one file pair per session
 
 | Situation | What happens |
 |---|---|
-| `./ussd_simulator config/x.yaml` | Loads that file directly, no picker |
+| `./ussd-simulator config/x.yaml` | Loads that file directly, no picker |
 | `config/` has 1 file | Loads it automatically |
 | `config/` has 2+ files | Shows interactive picker — navigate with `↑↓`, select with `Enter` |
 | `config/` empty or missing | Runs built-in SimBank demo |
@@ -286,32 +416,55 @@ The left pane shows a live error count. When it turns red, press `E`.
 
 ```
 src/
-  main.rs                entry point
+  lib.rs                 crate root — shared core, target/feature gating
+  bin/tui.rs             terminal frontend entry point
+  platform.rs            per-target shims (Instant: std on native, web-time on wasm)
   config.rs              config types: SimConfig, TransportConfig, MockFlow, FieldMap
-  config_picker.rs       startup picker — scans config/, interactive selector
+  config_picker.rs       startup picker — scans config/, interactive selector   [native]
+  validate.rs            static flow checks: dangling targets, unreachable nodes
+  web.rs                 wasm-bindgen boundary: Simulator + config helpers      [wasm]
   session/
     mod.rs               session state machine: Idle → Active → Ended / TimedOut / Error
     key.rs               session key generator: SIM-{date}-{msisdn_tail}-{hex}
     turn.rs              Turn struct + CON/END response parser
   adapter/
     mod.rs               UssdAdapter trait, AdapterRequest, AdapterResponse, into_turn()
-    mock.rs              offline mock adapter
-    africas_talking.rs   Africa's Talking POST form-encoded
-    custom_post.rs       custom POST JSON
-    custom_get.rs        custom GET query params
+    mock.rs              offline mock adapter — compiled for both targets
+    africas_talking.rs   Africa's Talking POST form-encoded                     [native]
+    custom_post.rs       custom POST JSON                                       [native]
+    custom_get.rs        custom GET query params                                [native]
+    web_http.rs          all three HTTP contracts over the browser's fetch      [wasm]
   log/
-    mod.rs               LogStore — creates log dir, delegates to writers
-    jsonl.rs             JSONL writer
-    transcript.rs        human-readable transcript writer
+    mod.rs               module root — renderers are shared, LogStore is native
+    jsonl.rs             JSONL renderer  → String / io::Write
+    transcript.rs        transcript renderer → String / io::Write
+    store.rs             LogStore — creates log dir, streams to files           [native]
   tui/
-    mod.rs               terminal setup, render loop, keyboard handling
-    app.rs               App state — session, input, errors, scroll
-    ui.rs                ratatui layout: three panes + error panel overlay
+    mod.rs               terminal setup, render loop, keyboard handling         [native]
+    app.rs               App state — session, input, errors, scroll             [native]
+    ui.rs                ratatui layout: three panes + error panel overlay      [native]
+web/                     browser frontend — this is the nginx docroot
+  index.html             three-pane layout + strict CSP
+  app.js                 DOM wiring only; all logic comes from the wasm module
+  styles.css
+  _selftest.html         iframe-driven UI regression harness (not deployed)
+  pkg/                   wasm-pack output — generated, gitignored
+deploy/
+  nginx.conf             server block: wasm MIME, CSP, compression, caching
+scripts/
+  build-web.sh           wasm-pack wrapper + bundle size report
+  serve-web.py           dev server for web/, with an optional /gw/ proxy
+  mock-gateway.py        throwaway USSD service with CORS, for browser testing
+  run-selftest.mjs       runs _selftest.html headless and reports pass/fail
 config/
   demo.yaml              built-in mock demo (SimBank)
-  at_example.yaml        Africa's Talking template
-  custom_post_example.yaml  custom POST JSON template
+  at.yaml                Africa's Talking template
 ```
+
+`[native]` marks modules excluded from the WebAssembly build. The split is by
+target where it is genuinely a target concern (the `Instant` shim, `getrandom`)
+and by the `native` Cargo feature where it needs to gate the binary — so
+`cargo build` and `wasm-pack build` each pull only what they can compile.
 
 ---
 

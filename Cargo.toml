@@ -3,15 +3,75 @@ name = "ussd-simulator"
 version = "0.1.0"
 edition = "2024"
 
+[lib]
+name = "ussd_simulator"
+# cdylib for the wasm-bindgen browser build, rlib for the native binary.
+crate-type = ["cdylib", "rlib"]
+
+[[bin]]
+name = "ussd-simulator"
+path = "src/bin/tui.rs"
+required-features = ["native"]
+
+# Size optimisation for the browser bundle only. Kept here rather than in
+# [profile.release] so the native binary isn't built with -Oz.
+[package.metadata.wasm-pack.profile.release]
+wasm-opt = ["-Oz"]
+
+[features]
+default = ["native"]
+
+# Native terminal build: the TUI, the HTTP adapters, and file-backed logging.
+# The browser build selects none of this — see README for the wasm commands.
+native = ["dep:ratatui", "dep:crossterm", "dep:reqwest"]
+
 [dependencies]
 serde      = { version = "=1.0.197", features = ["derive"] }
 serde_yaml = "=0.9.34"
 serde_json = "=1.0.114"
 anyhow     = "=1.0.80"
-indexmap   = "=2.2.6"
 chrono     = { version = "=0.4.34", features = ["serde"] }
 rand       = "=0.8.5"
-tempfile = "3.27.0"
-ratatui = "0.30.0"
-crossterm = "0.29.0"
-reqwest =  { version = "0.13.2", features = ["blocking", "json", "query", "form"] }
+
+# ── native only, gated by the `native` feature ────────────────────────────────
+ratatui   = { version = "0.30.0", optional = true }
+crossterm = { version = "0.29.0", optional = true }
+reqwest   = { version = "0.13.2", features = [
+    "blocking",
+    "json",
+    "query",
+    "form",
+], optional = true }
+
+# ── wasm only, selected by the target rather than a feature ───────────────────
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+wasm-bindgen             = "0.2"
+wasm-bindgen-futures     = "0.4"
+serde-wasm-bindgen       = "0.6"
+console_error_panic_hook = "0.1"
+js-sys                   = "0.3"
+
+# The browser's own HTTP client. reqwest has no blocking client on wasm32, so the
+# HTTP adapters reach `fetch` directly — see adapter/web_http.rs. Only the
+# interfaces used are enabled; web-sys compiles per-feature.
+web-sys = { version = "0.3", features = [
+    "AbortController",
+    "AbortSignal",
+    "Headers",
+    "Location",
+    "Request",
+    "RequestInit",
+    "RequestMode",
+    "Response",
+    "UrlSearchParams",
+    "Window",
+] }
+
+# `std::time::Instant` has no implementation on wasm32-unknown-unknown and
+# panics at runtime; web-time is a drop-in backed by the browser clock.
+web-time = "1.1"
+
+# `rand 0.8` pulls in getrandom 0.2, which refuses to compile for
+# wasm32-unknown-unknown unless its `js` backend is enabled. Declared directly
+# so the feature reaches the transitive copy via Cargo's feature unification.
+getrandom = { version = "0.2", features = ["js"] }

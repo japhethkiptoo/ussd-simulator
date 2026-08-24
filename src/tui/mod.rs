@@ -49,51 +49,43 @@ pub fn run(config: SimConfig) -> anyhow::Result<()> {
                     }
                 } else {
                     // ── Normal mode ───────────────────────────────────────────
+                    let session_active =
+                        app.session.as_ref().map(|s| s.is_active()).unwrap_or(false);
                     match key.code {
-                        // Quit
-                        KeyCode::Char('q') | KeyCode::Char('Q') => {
-                            app.should_quit = true;
-                        }
                         KeyCode::Char('c') if key.modifiers == KeyModifiers::CONTROL => {
                             app.should_quit = true;
                         }
 
-                        // Dial
-                        KeyCode::Char('d') | KeyCode::Char('D') => {
-                            app.dial();
-                        }
-
-                        // Send
                         KeyCode::Enter => {
                             app.send();
                         }
+                        KeyCode::Backspace => {
+                            app.pop_char();
+                        }
 
-                        // Terminate
+                        // When session active, all chars go to input before shortcuts are checked
+                        KeyCode::Char(c) if session_active => {
+                            app.push_char(c);
+                        }
+
+                        // Shortcuts — only reachable when no active session
+                        KeyCode::Char('q') | KeyCode::Char('Q') => {
+                            app.should_quit = true;
+                        }
+                        KeyCode::Char('d') | KeyCode::Char('D') => {
+                            app.dial();
+                        }
                         KeyCode::Char('t') | KeyCode::Char('T') => {
                             app.terminate();
                         }
-
-                        // Save log
                         KeyCode::Char('s') | KeyCode::Char('S') => {
                             app.save_log();
                         }
-
-                        // Toggle error panel
                         KeyCode::Char('e') | KeyCode::Char('E') => {
                             app.toggle_errors();
                         }
-
-                        // Input editing — only when session active
-                        KeyCode::Char(c) => {
-                            if app.session.as_ref().map(|s| s.is_active()).unwrap_or(false) {
-                                app.push_char(c);
-                            } else {
-                                app.set_status(format!("Press D to dial first  |  got: '{}'", c));
-                            }
-                        }
-
-                        KeyCode::Backspace => {
-                            app.pop_char();
+                        KeyCode::Char(_) => {
+                            app.set_status("Press D to dial first".to_string());
                         }
 
                         // Scroll event log

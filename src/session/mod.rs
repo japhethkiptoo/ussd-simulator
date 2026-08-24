@@ -3,10 +3,10 @@ pub mod turn;
 
 use chrono::Local;
 
-use crate::adapter::{AdapterRequest, UssdAdapter, into_turn};
+use crate::adapter::{AdapterRequest, AdapterResponse, UssdAdapter, into_turn};
 use crate::config::TextMode;
+use crate::platform::Instant;
 use crate::session::turn::{ResponseType, Turn, parse_response};
-use std::time::Instant;
 
 // ── Session state ─────────────────────────────────────────────────────────────
 
@@ -82,9 +82,28 @@ impl Session {
     // ── Public API ────────────────────────────────────────────────────────────
 
     pub fn dial(&mut self, adapter: &dyn UssdAdapter) -> Result<String, String> {
-        match &self.state {
-            SessionState::Active => return Err("Session already active".into()),
-            _ => {}
+        let req = self.begin_dial()?;
+        let res = adapter.execute(&req);
+        self.finish_turn(&req, res)
+    }
+
+    pub fn send(&mut self, input: &str, adapter: &dyn UssdAdapter) -> Result<String, String> {
+        let req = self.begin_send(input)?;
+        let res = adapter.execute(&req);
+        self.finish_turn(&req, res)
+    }
+
+    // ── Split-phase turns ─────────────────────────────────────────────────────
+    //
+    // `dial`/`send` above are these three calls in a row. They are separate for
+    // frontends that cannot block while the request is in flight: the browser
+    // build awaits `fetch` between `begin_*` and `finish_turn`, and the state
+    // machine advances at exactly the same two points either way.
+
+    /// Open a session and return the request for its first turn.
+    pub fn begin_dial(&mut self) -> Result<AdapterRequest, String> {
+        if matches!(self.state, SessionState::Active) {
+            return Err("Session already active".into());
         }
         self.turns.clear();
         self.turn_counter = 0;
@@ -92,10 +111,11 @@ impl Session {
         self.started_at = Some(Instant::now());
         self.last_activity_at = Some(Instant::now());
         self.state = SessionState::Active;
-        self.execute_turn("", adapter)
+        Ok(self.begin_turn(""))
     }
 
-    pub fn send(&mut self, input: &str, adapter: &dyn UssdAdapter) -> Result<String, String> {
+    /// Return the request for the next turn, refusing one the session can't take.
+    pub fn begin_send(&mut self, input: &str) -> Result<AdapterRequest, String> {
         match &self.state {
             SessionState::Active => {}
             other => return Err(format!("Cannot send — session is {}", other)),
@@ -103,7 +123,38 @@ impl Session {
         if self.check_timeout() {
             return Err("Session timed out".into());
         }
-        self.execute_turn(input, adapter)
+        Ok(self.begin_turn(input))
+    }
+
+    /// Record the outcome of the request `begin_dial`/`begin_send` handed out.
+    ///
+    /// An adapter error puts the session in `Error` — a request that never got a
+    /// response leaves nothing to continue from.
+    pub fn finish_turn(
+        &mut self,
+        req: &AdapterRequest,
+        res: Result<AdapterResponse, String>,
+    ) -> Result<String, String> {
+        let res = res.map_err(|e| {
+            self.state = SessionState::Error(e.clone());
+            e
+        })?;
+
+        let turn = into_turn(req, res);
+        let display = turn.display_text.clone();
+        let rtype = turn.response_type.clone();
+
+        self.turns.push(turn);
+
+        match rtype {
+            ResponseType::Continue => self.state = SessionState::Active,
+            ResponseType::End => self.state = SessionState::Ended,
+            ResponseType::Error => {
+                self.state = SessionState::Error("Bad response from service".into());
+            }
+        }
+
+        Ok(display)
     }
 
     pub fn prepare_send(&mut self, input: &str) -> Result<(), String> {
@@ -216,15 +267,13 @@ impl Session {
 
     // ── Internal ──────────────────────────────────────────────────────────────
 
-    fn execute_turn(&mut self, input: &str, adapter: &dyn UssdAdapter) -> Result<String, String> {
+    /// Count the turn, reset the inactivity clock, and build its request.
+    fn begin_turn(&mut self, input: &str) -> AdapterRequest {
         self.turn_counter += 1;
-
-        // Reset inactivity clock on every turn
         self.last_activity_at = Some(Instant::now());
-
         self.input_history.push(input.to_string());
 
-        let req = AdapterRequest {
+        AdapterRequest {
             session_key: self.key.clone(),
             msisdn: self.msisdn.clone(),
             service_code: self.service_code.clone(),
@@ -232,28 +281,7 @@ impl Session {
             user_input: input.to_string(),
             all_inputs: self.input_history.clone(),
             text_mode: self.text_mode.clone(),
-        };
-
-        let res = adapter.execute(&req).map_err(|e| {
-            self.state = SessionState::Error(e.clone());
-            e
-        })?;
-
-        let turn = into_turn(&req, res);
-        let display = turn.display_text.clone();
-        let rtype = turn.response_type.clone();
-
-        self.turns.push(turn);
-
-        match rtype {
-            ResponseType::Continue => self.state = SessionState::Active,
-            ResponseType::End => self.state = SessionState::Ended,
-            ResponseType::Error => {
-                self.state = SessionState::Error("Bad response from service".into());
-            }
         }
-
-        Ok(display)
     }
 
     fn check_timeout(&mut self) -> bool {

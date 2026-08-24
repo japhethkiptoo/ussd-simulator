@@ -1,0 +1,198 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>USSD Simulator</title>
+
+<!--
+  Strict CSP. 'wasm-unsafe-eval' is required: without it the browser refuses to
+  compile the WebAssembly module at all. No CDN, no third-party script, nothing
+  inline.
+
+  connect-src is the one deliberate opening: the HTTP adapters dial whatever
+  gateway URL is configured, which is by definition not known here. Narrow it to
+  your own hosts if you deploy this for a fixed service — e.g.
+  connect-src 'self' https://ussd.example.com — and drop http: if every target
+  speaks TLS. It gates only fetch; scripts and styles stay same-origin.
+-->
+<meta http-equiv="Content-Security-Policy"
+      content="default-src 'self';
+               script-src 'self' 'wasm-unsafe-eval';
+               style-src 'self';
+               img-src 'self' data:;
+               connect-src 'self' https: http:;
+               base-uri 'none';
+               form-action 'none';
+               object-src 'none';
+               frame-ancestors 'none'">
+
+<link rel="stylesheet" href="./styles.css">
+</head>
+<body>
+
+<header class="topbar">
+  <h1 class="brand">USSD&nbsp;<span>Simulator</span></h1>
+
+  <div class="topbar-group">
+    <label class="sr-only" for="config-select">Saved config</label>
+    <select id="config-select" title="Saved configs"></select>
+    <button id="btn-new" type="button" title="Create a new config">New</button>
+    <button id="btn-save" type="button" title="Save changes to this config">Save</button>
+    <button id="btn-delete" type="button" class="danger" title="Delete this config">Delete</button>
+  </div>
+
+  <div class="topbar-group">
+    <button id="btn-export" type="button" title="Download as YAML for config/">Export YAML</button>
+    <button id="btn-import" type="button" title="Load a YAML config">Import YAML</button>
+    <input id="file-import" type="file" accept=".yaml,.yml" hidden>
+  </div>
+
+  <div class="topbar-spacer"></div>
+
+  <button id="btn-errors" type="button" class="errors-toggle">
+    Errors <span id="error-count" class="badge">0</span>
+  </button>
+</header>
+
+<main class="grid">
+
+  <!-- ── Left: config + flow editor ─────────────────────────────────────── -->
+  <section class="panel">
+    <h2 class="panel-title">Session</h2>
+
+    <dl class="info" id="session-info">
+      <dt>Status</dt>   <dd id="i-status">IDLE</dd>
+      <dt>Key</dt>      <dd id="i-key" class="mono wrap">—</dd>
+      <dt>Turns</dt>    <dd id="i-turns">0</dd>
+      <dt>Elapsed</dt>  <dd id="i-elapsed">0s</dd>
+      <dt>Timeout in</dt><dd id="i-timeleft">—</dd>
+    </dl>
+
+    <h2 class="panel-title">Simulation</h2>
+    <p class="hint">Affects what you see on the phone screen.</p>
+
+    <div class="field">
+      <label for="f-name">Config name</label>
+      <input id="f-name" type="text" autocomplete="off">
+    </div>
+    <div class="field-row">
+      <div class="field">
+        <label for="f-msisdn">MSISDN</label>
+        <input id="f-msisdn" type="text" inputmode="numeric" autocomplete="off">
+      </div>
+      <div class="field">
+        <label for="f-code">Service code</label>
+        <input id="f-code" type="text" autocomplete="off">
+      </div>
+    </div>
+    <div class="field-row">
+      <div class="field">
+        <label for="f-timeout">Timeout (s)</label>
+        <input id="f-timeout" type="number" min="1" max="3600">
+      </div>
+      <div class="field">
+        <label for="f-textmode">Text mode</label>
+        <select id="f-textmode">
+          <option value="chained">chained</option>
+          <option value="latest">latest</option>
+        </select>
+      </div>
+    </div>
+
+    <details class="group">
+      <summary>Target gateway</summary>
+      <p class="hint">
+        Pick anything other than <code>mock</code> and Dial goes out to this URL
+        from your browser. A path like <code>/gw/ussd</code> works too, for a
+        service proxied onto this origin. The same fields export to YAML, so a
+        config dialled here runs unchanged in the terminal build.
+      </p>
+      <div class="field">
+        <label for="f-adapter">Adapter</label>
+        <select id="f-adapter">
+          <option value="mock">mock</option>
+          <option value="africas_talking">africas_talking</option>
+          <option value="custom_post">custom_post</option>
+          <option value="custom_get">custom_get</option>
+        </select>
+      </div>
+      <div class="field">
+        <label for="f-url">URL</label>
+        <input id="f-url" type="text" placeholder="https://…/ussd" autocomplete="off">
+      </div>
+      <div class="field">
+        <label for="f-headers">Headers (one per line, <code>Name: value</code>)</label>
+        <textarea id="f-headers" rows="3" spellcheck="false"
+                  placeholder="Authorization: Bearer …"></textarea>
+      </div>
+      <!-- Text is rewritten by app.js: a missing URL blocks dialling, a present
+           one gets the CORS reminder. -->
+      <p class="warn" id="adapter-warn" hidden>
+        Dialled from this page, so the endpoint must allow CORS for this origin.
+      </p>
+    </details>
+
+    <h2 class="panel-title">Flow</h2>
+    <p class="hint">
+      YAML for the <code>mock_flow</code> section. Node text must start with
+      <code>CON&nbsp;</code> or <code>END&nbsp;</code>.
+    </p>
+    <textarea id="f-flow" class="editor" rows="16" spellcheck="false"
+              autocapitalize="off" autocorrect="off"></textarea>
+    <ul class="issues" id="flow-issues"></ul>
+  </section>
+
+  <!-- ── Centre: the handset ────────────────────────────────────────────── -->
+  <section class="panel phone-panel">
+    <h2 class="panel-title">Phone</h2>
+
+    <div class="handset">
+      <div class="handset-bar">
+        <span id="p-code" class="mono">—</span>
+        <span id="p-badge" class="badge-type">IDLE</span>
+      </div>
+      <pre id="p-screen" class="screen" aria-live="polite"></pre>
+      <div class="handset-input">
+        <input id="p-input" type="text" autocomplete="off" placeholder="Type a selection…" disabled>
+        <button id="btn-send" type="button" disabled>Send</button>
+      </div>
+    </div>
+
+    <div class="actions">
+      <button id="btn-dial" type="button" class="primary">Dial</button>
+      <button id="btn-terminate" type="button" disabled>Terminate</button>
+    </div>
+    <div class="actions">
+      <button id="btn-jsonl" type="button" disabled>Download .jsonl</button>
+      <button id="btn-txt" type="button" disabled>Download .txt</button>
+    </div>
+    <p class="hint" id="p-hint">Press Dial to start a session.</p>
+  </section>
+
+  <!-- ── Right: event log ───────────────────────────────────────────────── -->
+  <section class="panel">
+    <h2 class="panel-title">
+      Event log
+      <button id="btn-clear-log" type="button" class="link">clear</button>
+    </h2>
+    <div id="event-log" class="event-log"></div>
+  </section>
+
+</main>
+
+<aside id="error-panel" class="error-panel" hidden>
+  <div class="error-panel-head">
+    <strong>Errors</strong>
+    <span class="topbar-spacer"></span>
+    <button id="btn-clear-errors" type="button" class="link">clear</button>
+    <button id="btn-close-errors" type="button" class="link">close</button>
+  </div>
+  <ul id="error-list" class="error-list"></ul>
+</aside>
+
+<div id="boot-error" class="boot-error" hidden></div>
+
+<script type="module" src="./app.js"></script>
+</body>
+</html>
