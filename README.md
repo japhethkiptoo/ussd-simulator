@@ -100,6 +100,20 @@ lipo -create \
   -output ussd_simulator
 ```
 
+### Install as a system command
+
+```bash
+cargo install --path .            # installs `ussd` to ~/.cargo/bin
+mkdir -p ~/.config/ussd-simulator
+cp config/*.yaml ~/.config/ussd-simulator/
+
+ussd                              # run from anywhere
+ussd path/to/service.yaml         # or load a specific config
+```
+
+`ussd` looks for configs in this order: `$USSD_CONFIG_DIR`, then `./config`
+in the current directory, then `~/.config/ussd-simulator`.
+
 ### Run
 
 ```bash

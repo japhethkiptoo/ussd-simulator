@@ -3,6 +3,10 @@ name = "ussd-simulator"
 version = "0.1.0"
 edition = "2024"
 
+[[bin]]
+name = "ussd"
+path = "src/main.rs"
+
 [dependencies]
 serde      = { version = "=1.0.197", features = ["derive"] }
 serde_yaml = "=0.9.34"
